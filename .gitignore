@@ -10,6 +10,13 @@ states/
 *.dbg.json
 *.tsbuildinfo
 
+# Hardhat
+cache/
+typechain-types/
+
+# Dependencies
+node_modules/
+
 # Optional
 .env
 .env.local
