@@ -5,6 +5,8 @@ import "@openzeppelin/contracts/access/Ownable.sol";
 import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+import "../shared/CallerIncentive.sol";
+import "../shared/CycleTracker.sol";
 
 interface IYieldVault {
     function getCycleAPY(uint256 cycleId) external view returns (uint256);
@@ -17,7 +19,7 @@ interface IYieldVault {
  * @notice Multi-deposit staking with lock periods, early unlock fees, and reward distribution
  * @dev Each stake creates an independent deposit - NOT merged like V1
  */
-contract EnhancedStakingV2 is Ownable, ReentrancyGuard {
+contract EnhancedStakingV2 is CallerIncentive, CycleTracker, ReentrancyGuard {
     using SafeERC20 for IERC20;
     
     // ============= STRUCTS =============
@@ -55,8 +57,6 @@ contract EnhancedStakingV2 is Ownable, ReentrancyGuard {
     uint256 public totalStaked;
     uint256 public minStakeAmount = 1 * 1e18;  // 1 RDRT minimum
     uint256 public maxDepositsPerUser = 50;     // Gas protection
-    uint256 public callerReward = 10 * 1e18;   // 10 RDRT for distribute caller
-    uint256 public lastDistributedCycle;
     uint256 private nextDepositId = 1;
     
     address public treasury = 0x399a9e066B659B4A0506d41B7B437A7865F2a448;
@@ -121,59 +121,31 @@ contract EnhancedStakingV2 is Ownable, ReentrancyGuard {
         uint256 amount
     );
     
-    event CallerRewarded(
-        address indexed caller,
-        uint256 reward
-    );
-    
     // ============= CONSTRUCTOR =============
     
     constructor(
         address _stakingToken,
         address initialOwner
-    ) Ownable(initialOwner) {
+    ) Ownable(initialOwner) CallerIncentive(_stakingToken, 10 * 1e18) {
         stakingToken = IERC20(_stakingToken);
         
         // Initialize lock options with early unlock fees
-        // Flexible - no lock, no boost, no fee
-        lockOptions.push(LockOption({
-            durationDays: 0,
-            boostBps: 10000,  // 1.0x
-            earlyFeeBps: 0,
-            active: true
-        }));
-        
-        // 1 Month - 2% boost, 0.1% early fee
-        lockOptions.push(LockOption({
-            durationDays: 30,
-            boostBps: 10200,  // 1.02x
-            earlyFeeBps: 10,  // 0.1%
-            active: true
-        }));
-        
-        // 3 Months - 5% boost, 0.3% early fee
-        lockOptions.push(LockOption({
-            durationDays: 90,
-            boostBps: 10500,  // 1.05x
-            earlyFeeBps: 30,  // 0.3%
-            active: true
-        }));
-        
-        // 6 Months - 8% boost, 0.6% early fee
-        lockOptions.push(LockOption({
-            durationDays: 180,
-            boostBps: 10800,  // 1.08x
-            earlyFeeBps: 60,  // 0.6%
-            active: true
-        }));
-        
-        // 1 Year - 10% boost, 1.2% early fee
-        lockOptions.push(LockOption({
-            durationDays: 365,
-            boostBps: 11000,  // 1.1x
-            earlyFeeBps: 120, // 1.2%
-            active: true
-        }));
+        lockOptions.push(LockOption({ durationDays: 0,   boostBps: 10000, earlyFeeBps: 0,   active: true })); // Flexible
+        lockOptions.push(LockOption({ durationDays: 30,  boostBps: 10200, earlyFeeBps: 10,  active: true })); // 1 Month
+        lockOptions.push(LockOption({ durationDays: 90,  boostBps: 10500, earlyFeeBps: 30,  active: true })); // 3 Months
+        lockOptions.push(LockOption({ durationDays: 180, boostBps: 10800, earlyFeeBps: 60,  active: true })); // 6 Months
+        lockOptions.push(LockOption({ durationDays: 365, boostBps: 11000, earlyFeeBps: 120, active: true })); // 1 Year
+    }
+    
+    // ============= MODIFIERS =============
+
+    /**
+     * @dev Validates deposit index and that the deposit is active. Returns storage ref.
+     */
+    modifier validActiveDeposit(uint256 depositIndex) {
+        require(depositIndex < userDeposits[msg.sender].length, "Invalid deposit index");
+        require(userDeposits[msg.sender][depositIndex].active, "Deposit not active");
+        _;
     }
     
     // ============= STAKING FUNCTIONS =============
@@ -189,16 +161,13 @@ contract EnhancedStakingV2 is Ownable, ReentrancyGuard {
         require(lockOptions[lockOptionId].active, "Lock option disabled");
         require(userDeposits[msg.sender].length < maxDepositsPerUser, "Max deposits reached");
         
-        // Transfer tokens
         stakingToken.safeTransferFrom(msg.sender, address(this), amount);
         
-        // Calculate lock time
         LockOption memory lockOpt = lockOptions[lockOptionId];
         uint256 lockedUntil = lockOpt.durationDays > 0 
             ? block.timestamp + (lockOpt.durationDays * 1 days) 
             : 0;
         
-        // Create new deposit
         uint256 depositId = nextDepositId++;
         userDeposits[msg.sender].push(Deposit({
             id: depositId,
@@ -211,49 +180,26 @@ contract EnhancedStakingV2 is Ownable, ReentrancyGuard {
         }));
         
         totalStaked += amount;
+        _addStakerIfNew(msg.sender);
         
-        // Add to active stakers if not already
-        if (!isActiveStaker[msg.sender]) {
-            stakerIndex[msg.sender] = activeStakers.length;
-            activeStakers.push(msg.sender);
-            isActiveStaker[msg.sender] = true;
-        }
-        
-        emit Staked(
-            msg.sender,
-            depositId,
-            amount,
-            lockOptionId,
-            lockedUntil,
-            lockOpt.boostBps
-        );
+        emit Staked(msg.sender, depositId, amount, lockOptionId, lockedUntil, lockOpt.boostBps);
     }
     
     /**
      * @notice Unstake a specific deposit (must be unlocked)
      * @param depositIndex Index in user's deposits array
      */
-    function unstake(uint256 depositIndex) external nonReentrant {
-        require(depositIndex < userDeposits[msg.sender].length, "Invalid deposit index");
-        
+    function unstake(uint256 depositIndex) external nonReentrant validActiveDeposit(depositIndex) {
         Deposit storage deposit = userDeposits[msg.sender][depositIndex];
-        require(deposit.active, "Deposit not active");
         require(deposit.lockedUntil <= block.timestamp, "Still locked - use earlyUnstake");
         
         uint256 amount = deposit.amount;
         uint256 depositId = deposit.id;
         
-        // Mark as inactive
-        deposit.active = false;
-        deposit.amount = 0;
-        totalStaked -= amount;
-        
-        // Check if user still has active deposits
+        _deactivateDeposit(deposit);
         _checkAndRemoveStaker(msg.sender);
         
-        // Transfer tokens
         stakingToken.safeTransfer(msg.sender, amount);
-        
         emit Unstaked(msg.sender, depositId, amount);
     }
     
@@ -262,27 +208,21 @@ contract EnhancedStakingV2 is Ownable, ReentrancyGuard {
      * @param depositIndex Index in user's deposits array
      * @param amount Amount to unstake
      */
-    function unstakePartial(uint256 depositIndex, uint256 amount) external nonReentrant {
-        require(depositIndex < userDeposits[msg.sender].length, "Invalid deposit index");
-        
+    function unstakePartial(uint256 depositIndex, uint256 amount) external nonReentrant validActiveDeposit(depositIndex) {
         Deposit storage deposit = userDeposits[msg.sender][depositIndex];
-        require(deposit.active, "Deposit not active");
         require(deposit.lockedUntil <= block.timestamp, "Still locked");
         require(amount > 0 && amount <= deposit.amount, "Invalid amount");
         
         uint256 depositId = deposit.id;
-        
         deposit.amount -= amount;
         totalStaked -= amount;
         
-        // If fully unstaked, mark inactive
         if (deposit.amount == 0) {
             deposit.active = false;
             _checkAndRemoveStaker(msg.sender);
         }
         
         stakingToken.safeTransfer(msg.sender, amount);
-        
         emit Unstaked(msg.sender, depositId, amount);
     }
     
@@ -290,35 +230,23 @@ contract EnhancedStakingV2 is Ownable, ReentrancyGuard {
      * @notice Early unstake with fee penalty
      * @param depositIndex Index in user's deposits array
      */
-    function earlyUnstake(uint256 depositIndex) external nonReentrant {
-        require(depositIndex < userDeposits[msg.sender].length, "Invalid deposit index");
-        
+    function earlyUnstake(uint256 depositIndex) external nonReentrant validActiveDeposit(depositIndex) {
         Deposit storage deposit = userDeposits[msg.sender][depositIndex];
-        require(deposit.active, "Deposit not active");
         require(deposit.lockedUntil > block.timestamp, "Already unlocked - use normal unstake");
         
         uint256 amount = deposit.amount;
         uint256 depositId = deposit.id;
         LockOption memory lockOpt = lockOptions[deposit.lockOptionId];
         
-        // Calculate fee
         uint256 fee = (amount * lockOpt.earlyFeeBps) / 10000;
         uint256 userReceives = amount - fee;
         
-        // Mark as inactive
-        deposit.active = false;
-        deposit.amount = 0;
-        totalStaked -= amount;
-        
-        // Check if user still has active deposits
+        _deactivateDeposit(deposit);
         _checkAndRemoveStaker(msg.sender);
         
-        // Transfer fee to treasury
         if (fee > 0) {
             stakingToken.safeTransfer(treasury, fee);
         }
-        
-        // Transfer remaining to user
         stakingToken.safeTransfer(msg.sender, userReceives);
         
         emit EarlyUnstaked(msg.sender, depositId, amount, fee);
@@ -334,9 +262,9 @@ contract EnhancedStakingV2 is Ownable, ReentrancyGuard {
         for (uint256 i = 0; i < deposits.length; i++) {
             if (deposits[i].active && deposits[i].lockedUntil <= block.timestamp) {
                 totalToUnstake += deposits[i].amount;
+                emit Unstaked(msg.sender, deposits[i].id, deposits[i].amount);
                 deposits[i].active = false;
                 deposits[i].amount = 0;
-                emit Unstaked(msg.sender, deposits[i].id, deposits[i].amount);
             }
         }
         
@@ -353,13 +281,11 @@ contract EnhancedStakingV2 is Ownable, ReentrancyGuard {
      * @param depositIndex Index in user's deposits array
      * @param newLockOptionId New lock option (must be >= current)
      */
-    function extendLock(uint256 depositIndex, uint256 newLockOptionId) external {
-        require(depositIndex < userDeposits[msg.sender].length, "Invalid deposit index");
+    function extendLock(uint256 depositIndex, uint256 newLockOptionId) external validActiveDeposit(depositIndex) {
         require(newLockOptionId < lockOptions.length, "Invalid lock option");
         require(lockOptions[newLockOptionId].active, "Lock option disabled");
         
         Deposit storage deposit = userDeposits[msg.sender][depositIndex];
-        require(deposit.active, "Deposit not active");
         require(newLockOptionId > deposit.lockOptionId, "Must increase lock duration");
         
         LockOption memory newLockOpt = lockOptions[newLockOptionId];
@@ -375,33 +301,22 @@ contract EnhancedStakingV2 is Ownable, ReentrancyGuard {
     
     /**
      * @notice Distribute rewards for the next pending cycle - PERMISSIONLESS
-     * @dev Anyone can call this and earn 10 RDRT caller reward
-     * @return cycleId The cycle that was processed
-     * @return totalReward Total rewards distributed
+     * @dev Anyone can call and earn caller reward via CallerIncentive
      */
     function distributeRewards() external nonReentrant returns (uint256 cycleId, uint256 totalReward) {
         require(address(yieldVault) != address(0), "YieldVault not set");
         
-        // Get next cycle to distribute
-        uint256 nextCycle = lastDistributedCycle + 1;
+        uint256 nextCycle = lastProcessedCycle + 1;
         require(yieldVault.isCycleProcessed(nextCycle), "Cycle not processed by YieldVault");
         
-        // Get APY for this cycle
         uint256 apyBps = yieldVault.getCycleAPY(nextCycle);
         require(apyBps > 0, "Invalid APY");
         
-        // Calculate total reward for this cycle
         // Daily reward = (totalStaked * APY) / 365 / 10000
         totalReward = (totalStaked * apyBps) / 365 / 10000;
         
-        // Calculate total weighted stake
-        uint256 totalWeightedStake = 0;
-        for (uint256 i = 0; i < activeStakers.length; i++) {
-            address staker = activeStakers[i];
-            totalWeightedStake += _getUserWeightedStake(staker);
-        }
+        uint256 totalWeightedStake = _getTotalWeightedStake();
         
-        // Distribute rewards proportionally
         if (totalWeightedStake > 0 && totalReward > 0) {
             for (uint256 i = 0; i < activeStakers.length; i++) {
                 address staker = activeStakers[i];
@@ -414,7 +329,6 @@ contract EnhancedStakingV2 is Ownable, ReentrancyGuard {
             }
         }
         
-        // Record distribution
         cycleDistributions[nextCycle] = CycleDistribution({
             cycleId: nextCycle,
             totalReward: totalReward,
@@ -423,17 +337,10 @@ contract EnhancedStakingV2 is Ownable, ReentrancyGuard {
             distributedBy: msg.sender
         });
         
-        lastDistributedCycle = nextCycle;
-        
-        // Pay caller reward (10 RDRT)
-        if (callerReward > 0) {
-            stakingToken.safeTransfer(msg.sender, callerReward);
-            emit CallerRewarded(msg.sender, callerReward);
-        }
+        _advanceCycle();
+        _rewardCaller(msg.sender);
         
         emit RewardsDistributed(nextCycle, totalReward, activeStakers.length, msg.sender);
-        
-        return (nextCycle, totalReward);
     }
     
     /**
@@ -457,13 +364,11 @@ contract EnhancedStakingV2 is Ownable, ReentrancyGuard {
     function getActiveDeposits(address user) external view returns (Deposit[] memory) {
         Deposit[] storage allDeposits = userDeposits[user];
         
-        // Count active deposits
         uint256 activeCount = 0;
         for (uint256 i = 0; i < allDeposits.length; i++) {
             if (allDeposits[i].active) activeCount++;
         }
         
-        // Build active deposits array
         Deposit[] memory active = new Deposit[](activeCount);
         uint256 j = 0;
         for (uint256 i = 0; i < allDeposits.length; i++) {
@@ -480,42 +385,21 @@ contract EnhancedStakingV2 is Ownable, ReentrancyGuard {
      * @notice Get user's total staked amount across all deposits
      */
     function getTotalStaked(address user) external view returns (uint256) {
-        uint256 total = 0;
-        Deposit[] storage deposits = userDeposits[user];
-        for (uint256 i = 0; i < deposits.length; i++) {
-            if (deposits[i].active) {
-                total += deposits[i].amount;
-            }
-        }
-        return total;
+        return _sumActiveDeposits(user, _DepositFilter.All);
     }
     
     /**
      * @notice Get user's flexible (unlocked) balance
      */
     function getFlexibleBalance(address user) external view returns (uint256) {
-        uint256 total = 0;
-        Deposit[] storage deposits = userDeposits[user];
-        for (uint256 i = 0; i < deposits.length; i++) {
-            if (deposits[i].active && deposits[i].lockedUntil <= block.timestamp) {
-                total += deposits[i].amount;
-            }
-        }
-        return total;
+        return _sumActiveDeposits(user, _DepositFilter.Unlocked);
     }
     
     /**
      * @notice Get user's locked balance
      */
     function getLockedBalance(address user) external view returns (uint256) {
-        uint256 total = 0;
-        Deposit[] storage deposits = userDeposits[user];
-        for (uint256 i = 0; i < deposits.length; i++) {
-            if (deposits[i].active && deposits[i].lockedUntil > block.timestamp) {
-                total += deposits[i].amount;
-            }
-        }
-        return total;
+        return _sumActiveDeposits(user, _DepositFilter.Locked);
     }
     
     /**
@@ -607,42 +491,66 @@ contract EnhancedStakingV2 is Ownable, ReentrancyGuard {
     function canDistribute() external view returns (bool, uint256 nextCycle) {
         if (address(yieldVault) == address(0)) return (false, 0);
         
-        nextCycle = lastDistributedCycle + 1;
+        nextCycle = lastProcessedCycle + 1;
         bool canDist = yieldVault.isCycleProcessed(nextCycle);
         
         return (canDist, nextCycle);
     }
     
+    // ============= INTERNAL FUNCTIONS =============
+
+    enum _DepositFilter { All, Unlocked, Locked }
+
     /**
-     * @notice Get number of pending cycles to distribute
+     * @dev Sum active deposit amounts filtered by lock status.
      */
-    function getPendingCyclesCount() external view returns (uint256) {
-        if (address(yieldVault) == address(0)) return 0;
-        
-        uint256 vaultLastCycle = yieldVault.lastProcessedCycle();
-        if (vaultLastCycle <= lastDistributedCycle) return 0;
-        
-        return vaultLastCycle - lastDistributedCycle;
+    function _sumActiveDeposits(address user, _DepositFilter filter) internal view returns (uint256 total) {
+        Deposit[] storage deposits = userDeposits[user];
+        for (uint256 i = 0; i < deposits.length; i++) {
+            if (!deposits[i].active) continue;
+            if (filter == _DepositFilter.Unlocked && deposits[i].lockedUntil > block.timestamp) continue;
+            if (filter == _DepositFilter.Locked && deposits[i].lockedUntil <= block.timestamp) continue;
+            total += deposits[i].amount;
+        }
+    }
+
+    /**
+     * @dev Deactivate a deposit and reduce totalStaked.
+     */
+    function _deactivateDeposit(Deposit storage deposit) internal {
+        totalStaked -= deposit.amount;
+        deposit.active = false;
+        deposit.amount = 0;
+    }
+
+    /**
+     * @dev Add user to activeStakers set if not already present.
+     */
+    function _addStakerIfNew(address user) internal {
+        if (!isActiveStaker[user]) {
+            stakerIndex[user] = activeStakers.length;
+            activeStakers.push(user);
+            isActiveStaker[user] = true;
+        }
     }
     
-    // ============= INTERNAL FUNCTIONS =============
-    
-    function _getUserWeightedStake(address user) internal view returns (uint256) {
-        uint256 weighted = 0;
+    function _getUserWeightedStake(address user) internal view returns (uint256 weighted) {
         Deposit[] storage deposits = userDeposits[user];
-        
         for (uint256 i = 0; i < deposits.length; i++) {
             if (deposits[i].active) {
                 uint256 boost = lockOptions[deposits[i].lockOptionId].boostBps;
                 weighted += (deposits[i].amount * boost) / 10000;
             }
         }
-        
-        return weighted;
+    }
+
+    function _getTotalWeightedStake() internal view returns (uint256 total) {
+        for (uint256 i = 0; i < activeStakers.length; i++) {
+            total += _getUserWeightedStake(activeStakers[i]);
+        }
     }
     
     function _checkAndRemoveStaker(address user) internal {
-        // Check if user still has any active deposits
         bool hasActive = false;
         Deposit[] storage deposits = userDeposits[user];
         
@@ -653,7 +561,6 @@ contract EnhancedStakingV2 is Ownable, ReentrancyGuard {
             }
         }
         
-        // Remove from active stakers if no active deposits
         if (!hasActive && isActiveStaker[user]) {
             uint256 index = stakerIndex[user];
             uint256 lastIndex = activeStakers.length - 1;
@@ -668,6 +575,11 @@ contract EnhancedStakingV2 is Ownable, ReentrancyGuard {
             isActiveStaker[user] = false;
             delete stakerIndex[user];
         }
+    }
+
+    function _upstreamLastCycle() internal view override returns (uint256) {
+        if (address(yieldVault) == address(0)) return 0;
+        return yieldVault.lastProcessedCycle();
     }
     
     // ============= ADMIN FUNCTIONS =============
@@ -687,10 +599,6 @@ contract EnhancedStakingV2 is Ownable, ReentrancyGuard {
     
     function setMaxDepositsPerUser(uint256 _max) external onlyOwner {
         maxDepositsPerUser = _max;
-    }
-    
-    function setCallerReward(uint256 _reward) external onlyOwner {
-        callerReward = _reward;
     }
     
     function addLockOption(
