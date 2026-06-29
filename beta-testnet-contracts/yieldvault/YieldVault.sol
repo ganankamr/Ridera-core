@@ -3,6 +3,9 @@ pragma solidity ^0.8.20;
 
 import "@openzeppelin/contracts/access/Ownable.sol";
 import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+import "@openzeppelin/contracts/utils/Pausable.sol";
 
 interface IProofRegistry {
     function cycles(uint256 cycleId) external view returns (
@@ -14,7 +17,8 @@ interface IProofRegistry {
     function lastCycleId() external view returns (uint256);
 }
 
-contract YieldVault is Ownable {
+contract YieldVault is Ownable, ReentrancyGuard, Pausable {
+    using SafeERC20 for IERC20;
     IERC20 public rewardToken;
     IProofRegistry public proofRegistry;
     
@@ -70,7 +74,7 @@ contract YieldVault is Ownable {
      * @notice Process the next cycle - calculate and store APY
      * @dev Anyone can call - caller receives 10 RDRT reward
      */
-    function processNextCycle() external returns (uint256 cycleId, uint256 apyBps) {
+    function processNextCycle() external nonReentrant whenNotPaused returns (uint256 cycleId, uint256 apyBps) {
         uint256 nextCycle = lastProcessedCycle + 1;
         
         // Check if cycle exists in ProofRegistry
@@ -100,7 +104,7 @@ contract YieldVault is Ownable {
         
         // Reward caller with 10 RDRT
         if (callerReward > 0) {
-            rewardToken.transfer(msg.sender, callerReward);
+            rewardToken.safeTransfer(msg.sender, callerReward);
         }
         
         emit CycleProcessed(nextCycle, totalSRU, apyBps, msg.sender);
@@ -138,6 +142,15 @@ contract YieldVault is Ownable {
     }
     
     function setProofRegistry(address _proofRegistry) external onlyOwner {
+        require(_proofRegistry != address(0), "Invalid address");
         proofRegistry = IProofRegistry(_proofRegistry);
+    }
+
+    function pause() external onlyOwner {
+        _pause();
+    }
+
+    function unpause() external onlyOwner {
+        _unpause();
     }
 }

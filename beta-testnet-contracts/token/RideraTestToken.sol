@@ -3,8 +3,9 @@ pragma solidity ^0.8.20;
 
 import "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import "@openzeppelin/contracts/access/Ownable.sol";
+import "@openzeppelin/contracts/utils/Pausable.sol";
 
-contract RideraDailyMint is ERC20, Ownable {
+contract RideraDailyMint is ERC20, Ownable, Pausable {
     uint256 public dailyAmount = 550 * 1e18; 
     uint256 public cooldown = 24 hours;
 
@@ -12,7 +13,7 @@ contract RideraDailyMint is ERC20, Ownable {
 
     constructor() ERC20("Ridera Test Token", "RDRT") Ownable(msg.sender) {}
 
-    function claimDaily() external {
+    function claimDaily() external whenNotPaused {
         require(
             block.timestamp >= lastClaim[msg.sender] + cooldown,
             "Already claimed. Try again later."
@@ -32,5 +33,13 @@ contract RideraDailyMint is ERC20, Ownable {
 
     function setCooldown(uint256 timeSeconds) external onlyOwner {
         cooldown = timeSeconds;
+    }
+
+    function pause() external onlyOwner {
+        _pause();
+    }
+
+    function unpause() external onlyOwner {
+        _unpause();
     }
 }
