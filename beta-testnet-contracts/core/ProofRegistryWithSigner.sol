@@ -5,10 +5,14 @@ import "@openzeppelin/contracts/access/Ownable.sol";
 import "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import "@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol";
 import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+import "@openzeppelin/contracts/utils/Pausable.sol";
 
-contract ProofRegistryWithSigner is Ownable {
+contract ProofRegistryWithSigner is Ownable, ReentrancyGuard, Pausable {
     using ECDSA for bytes32;
     using MessageHashUtils for bytes32;
+    using SafeERC20 for IERC20;
 
     address public signer; 
     IERC20 public rewardToken;
@@ -42,15 +46,25 @@ contract ProofRegistryWithSigner is Ownable {
     }
 
     function updateSigner(address newSigner) external onlyOwner {
+        require(newSigner != address(0), "Invalid signer address");
         signer = newSigner;
     }
 
     function updateRewardToken(address newToken) external onlyOwner {
+        require(newToken != address(0), "Invalid token address");
         rewardToken = IERC20(newToken);
     }
 
     function updateRewardAmount(uint256 newAmount) external onlyOwner {
         rewardAmount = newAmount;
+    }
+
+    function pause() external onlyOwner {
+        _pause();
+    }
+
+    function unpause() external onlyOwner {
+        _unpause();
     }
 
     function submitCycle(
@@ -59,7 +73,7 @@ contract ProofRegistryWithSigner is Ownable {
         uint256 timestamp,
         bytes32 merkleRoot,
         bytes calldata signature
-    ) external {
+    ) external nonReentrant whenNotPaused {
         require(cycleId > lastCycleId, "Cycle already used or invalid");
 
         // Create message hash
@@ -85,10 +99,7 @@ contract ProofRegistryWithSigner is Ownable {
         lastCycleId = cycleId;
 
         // Reward caller
-        require(
-            rewardToken.transfer(msg.sender, rewardAmount),
-            "Reward transfer failed"
-        );
+        rewardToken.safeTransfer(msg.sender, rewardAmount);
 
         emit CycleSubmitted(cycleId, totalSRU, timestamp, merkleRoot, msg.sender);
     }

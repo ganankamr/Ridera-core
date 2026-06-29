@@ -5,6 +5,7 @@ import "@openzeppelin/contracts/access/Ownable.sol";
 import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+import "@openzeppelin/contracts/utils/Pausable.sol";
 
 interface IYieldVault {
     function getCycleAPY(uint256 cycleId) external view returns (uint256);
@@ -17,7 +18,7 @@ interface IYieldVault {
  * @notice Multi-deposit staking with lock periods, early unlock fees, and reward distribution
  * @dev Each stake creates an independent deposit - NOT merged like V1
  */
-contract EnhancedStakingV2 is Ownable, ReentrancyGuard {
+contract EnhancedStakingV2 is Ownable, ReentrancyGuard, Pausable {
     using SafeERC20 for IERC20;
     
     // ============= STRUCTS =============
@@ -183,7 +184,7 @@ contract EnhancedStakingV2 is Ownable, ReentrancyGuard {
      * @param amount Amount of tokens to stake
      * @param lockOptionId Lock option index (0=flexible, 1=30d, 2=90d, 3=180d, 4=365d)
      */
-    function stake(uint256 amount, uint256 lockOptionId) external nonReentrant {
+    function stake(uint256 amount, uint256 lockOptionId) external nonReentrant whenNotPaused {
         require(amount >= minStakeAmount, "Below minimum stake");
         require(lockOptionId < lockOptions.length, "Invalid lock option");
         require(lockOptions[lockOptionId].active, "Lock option disabled");
@@ -333,10 +334,12 @@ contract EnhancedStakingV2 is Ownable, ReentrancyGuard {
         
         for (uint256 i = 0; i < deposits.length; i++) {
             if (deposits[i].active && deposits[i].lockedUntil <= block.timestamp) {
-                totalToUnstake += deposits[i].amount;
+                uint256 depositAmount = deposits[i].amount;
+                uint256 depositId = deposits[i].id;
                 deposits[i].active = false;
                 deposits[i].amount = 0;
-                emit Unstaked(msg.sender, deposits[i].id, deposits[i].amount);
+                totalToUnstake += depositAmount;
+                emit Unstaked(msg.sender, depositId, depositAmount);
             }
         }
         
@@ -673,6 +676,7 @@ contract EnhancedStakingV2 is Ownable, ReentrancyGuard {
     // ============= ADMIN FUNCTIONS =============
     
     function setYieldVault(address _vault) external onlyOwner {
+        require(_vault != address(0), "Invalid vault address");
         yieldVault = IYieldVault(_vault);
     }
     
@@ -723,6 +727,15 @@ contract EnhancedStakingV2 is Ownable, ReentrancyGuard {
     }
     
     function emergencyWithdraw(address token, uint256 amount) external onlyOwner {
+        require(token != address(0), "Invalid token address");
         IERC20(token).safeTransfer(owner(), amount);
+    }
+
+    function pause() external onlyOwner {
+        _pause();
+    }
+
+    function unpause() external onlyOwner {
+        _unpause();
     }
 }
