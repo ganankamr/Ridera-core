@@ -3,6 +3,7 @@ pragma solidity ^0.8.20;
 
 import "@openzeppelin/contracts/access/Ownable.sol";
 import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 
 interface IProofRegistry {
     function cycles(uint256 cycleId) external view returns (
@@ -15,6 +16,8 @@ interface IProofRegistry {
 }
 
 contract YieldVault is Ownable {
+    using SafeERC20 for IERC20;
+
     IERC20 public rewardToken;
     IProofRegistry public proofRegistry;
     
@@ -100,7 +103,7 @@ contract YieldVault is Ownable {
         
         // Reward caller with 10 RDRT
         if (callerReward > 0) {
-            rewardToken.transfer(msg.sender, callerReward);
+            rewardToken.safeTransfer(msg.sender, callerReward);
         }
         
         emit CycleProcessed(nextCycle, totalSRU, apyBps, msg.sender);
@@ -138,6 +141,7 @@ contract YieldVault is Ownable {
     }
     
     function setProofRegistry(address _proofRegistry) external onlyOwner {
+        require(_proofRegistry != address(0), "Invalid registry address");
         proofRegistry = IProofRegistry(_proofRegistry);
     }
 }
