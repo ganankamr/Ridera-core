@@ -333,10 +333,11 @@ contract EnhancedStakingV2 is Ownable, ReentrancyGuard {
         
         for (uint256 i = 0; i < deposits.length; i++) {
             if (deposits[i].active && deposits[i].lockedUntil <= block.timestamp) {
-                totalToUnstake += deposits[i].amount;
+                uint256 depositAmount = deposits[i].amount;
+                totalToUnstake += depositAmount;
                 deposits[i].active = false;
                 deposits[i].amount = 0;
-                emit Unstaked(msg.sender, deposits[i].id, deposits[i].amount);
+                emit Unstaked(msg.sender, deposits[i].id, depositAmount);
             }
         }
         
@@ -673,6 +674,7 @@ contract EnhancedStakingV2 is Ownable, ReentrancyGuard {
     // ============= ADMIN FUNCTIONS =============
     
     function setYieldVault(address _vault) external onlyOwner {
+        require(_vault != address(0), "Invalid vault address");
         yieldVault = IYieldVault(_vault);
     }
     

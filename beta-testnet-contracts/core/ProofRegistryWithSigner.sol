@@ -42,10 +42,12 @@ contract ProofRegistryWithSigner is Ownable {
     }
 
     function updateSigner(address newSigner) external onlyOwner {
+        require(newSigner != address(0), "Invalid signer address");
         signer = newSigner;
     }
 
     function updateRewardToken(address newToken) external onlyOwner {
+        require(newToken != address(0), "Invalid token address");
         rewardToken = IERC20(newToken);
     }
 
